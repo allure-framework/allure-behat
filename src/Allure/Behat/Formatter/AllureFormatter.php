@@ -23,25 +23,30 @@ namespace Allure\Behat\Formatter;
 use Allure\Behat\Exception\ArtifactExceptionInterface;
 use Allure\Behat\Printer\DummyOutputPrinter;
 use Behat\Behat\EventDispatcher\Event\AfterFeatureTested;
-use Behat\Behat\EventDispatcher\Event\AfterOutlineTested;
+use Behat\Behat\EventDispatcher\Event\AfterScenarioSetup;
 use Behat\Behat\EventDispatcher\Event\AfterScenarioTested;
 use Behat\Behat\EventDispatcher\Event\AfterStepTested;
 use Behat\Behat\EventDispatcher\Event\BeforeFeatureTested;
-use Behat\Behat\EventDispatcher\Event\BeforeOutlineTested;
 use Behat\Behat\EventDispatcher\Event\BeforeScenarioTested;
 use Behat\Behat\EventDispatcher\Event\BeforeStepTested;
+use Behat\Behat\EventDispatcher\Event\ExampleTested;
 use Behat\Behat\Tester\Result\StepResult;
 use Behat\Gherkin\Node\ExampleNode;
 use Behat\Gherkin\Node\FeatureNode;
 use Behat\Gherkin\Node\ScenarioInterface;
+use Behat\Testwork\Call\CallResults;
 use Behat\Testwork\Counter\Timer;
 use Behat\Testwork\EventDispatcher\Event\AfterExerciseCompleted;
 use Behat\Testwork\EventDispatcher\Event\AfterSuiteTested;
 use Behat\Testwork\EventDispatcher\Event\BeforeExerciseCompleted;
 use Behat\Testwork\EventDispatcher\Event\BeforeSuiteTested;
+use Behat\Testwork\Hook\Tester\Setup\HookedSetup;
+use Behat\Testwork\Hook\Tester\Setup\HookedTeardown;
 use Behat\Testwork\Output\Formatter;
 use Behat\Testwork\Output\Printer\OutputPrinter;
 use Behat\Testwork\Tester\Result\ExceptionResult;
+use Behat\Testwork\Tester\Result\TestResult;
+use Behat\Testwork\Tester\Result\TestWithSetupResult;
 use Symfony\Component\DependencyInjection\ParameterBag\ParameterBag;
 use Yandex\Allure\Adapter\Allure;
 use Yandex\Allure\Adapter\AllureException;
@@ -87,7 +92,6 @@ class AllureFormatter implements Formatter
   protected $severity_key;
   protected $parameters;
   protected $printer;
-  protected $outlineCounter = 0;
 
   /** @var  \Behat\Testwork\Exception\ExceptionPresenter */
   protected $presenter;
@@ -95,6 +99,7 @@ class AllureFormatter implements Formatter
   /** @var  Allure */
   private $lifecycle;
 
+  private $scenarioSetup;
   private $scopeAnnotation = [];
 
   use AttachmentSupport;
@@ -150,9 +155,11 @@ class AllureFormatter implements Formatter
       'tester.feature_tested.before' => 'onBeforeFeatureTested',
       'tester.feature_tested.after' => 'onAfterFeatureTested',
       'tester.scenario_tested.before' => 'onBeforeScenarioTested',
+      AfterScenarioSetup::AFTER_SETUP => 'onAfterScenarioSetup',
       'tester.scenario_tested.after' => 'onAfterScenarioTested',
-      'tester.outline_tested.before' => 'onBeforeOutlineTested',
-      'tester.outline_tested.after' => 'onAfterOutlineTested',
+      ExampleTested::BEFORE => 'onBeforeScenarioTested',
+      ExampleTested::AFTER_SETUP => 'onAfterScenarioSetup',
+      ExampleTested::AFTER => 'onAfterScenarioTested',
       'tester.step_tested.before' => 'onBeforeStepTested',
       'tester.step_tested.after' => 'onAfterStepTested',
     );
@@ -254,63 +261,51 @@ class AllureFormatter implements Formatter
 
   public function onBeforeScenarioTested(BeforeScenarioTested $event)
   {
-    /** @var \Behat\Gherkin\Node\ScenarioNode $scenario */
     $scenario = $event->getScenario();
-    /** @var \Behat\Gherkin\Node\FeatureNode $feature */
     $feature = $event->getFeature();
 
+    $this->exception = null;
+    $this->attachment = [];
 
     $annotations = array_merge(
       $this->parseFeatureAnnotations($feature),
       $this->parseScenarioAnnotations($scenario)
     );
 
+    if ($scenario instanceof ExampleNode) {
+      $scenarioName = sprintf('%s:%d', $feature->getFile(), $scenario->getLine());
+      $title = $scenario->getOutlineTitle();
+      $annotations = array_merge($annotations, $this->parseExampleAnnotations($scenario->getTokens()));
+    } else {
+      $title = $scenario->getTitle();
+      $scenarioName = sprintf('%s | %s', $feature->getTitle(), $title);
+    }
+
     $annotationManager = new AnnotationManager($annotations);
-    $scenarioName = sprintf('%s | %s', $feature->getTitle(), $scenario->getTitle());
     $scenarioEvent = new TestCaseStartedEvent($this->uuid, $scenarioName);
     $annotationManager->updateTestCaseEvent($scenarioEvent);
 
-    $this->getLifeCycle()->fire($scenarioEvent->withTitle($scenario->getTitle()));
+    $this->getLifeCycle()->fire($scenarioEvent->withTitle($title));
+  }
 
+  public function onAfterScenarioSetup(AfterScenarioSetup $event)
+  {
+    $this->scenarioSetup = $event->getSetup();
+    if ($this->scenarioSetup instanceof HookedSetup) {
+      $this->recordHookExceptions($this->scenarioSetup->getHookCallResults());
+    }
   }
 
   public function onAfterScenarioTested(AfterScenarioTested $event)
   {
-    $this->processScenarioResult($event->getTestResult());
-  }
+    $result = $event->getTestResult();
+    $this->recordResultException($result);
 
-  public function onBeforeOutlineTested(BeforeOutlineTested $event)
-  {
-    $examples = $event->getOutline()->getExamples();
-
-    if ($this->outlineCounter >= count($examples)) {
-      $this->outlineCounter = 0;
+    $teardown = $event->getTeardown();
+    if ($teardown instanceof HookedTeardown) {
+      $this->recordHookExceptions($teardown->getHookCallResults());
     }
-
-    $example = $examples[$this->outlineCounter];
-    $feature = $event->getFeature();
-
-    $scenarioName = sprintf(
-      '%s:%d',
-      $feature->getFile(),
-      $example->getLine()
-    );
-
-    $scenarioEvent = new TestCaseStartedEvent($this->uuid, $scenarioName);
-    $annotations = array_merge(
-      $this->parseFeatureAnnotations($feature),
-      $this->parseScenarioAnnotations($example),
-      $this->parseExampleAnnotations($example->getTokens())
-    );
-    $this->outlineCounter++;
-    $annotationManager = new AnnotationManager($annotations);
-    $annotationManager->updateTestCaseEvent($scenarioEvent);
-    $this->getLifeCycle()->fire($scenarioEvent->withTitle($example->getOutlineTitle()));
-  }
-
-  public function onAfterOutlineTested(AfterOutlineTested $event)
-  {
-    $this->processScenarioResult($event->getTestResult());
+    $this->processScenarioResult(new TestWithSetupResult($this->scenarioSetup, $result, $teardown));
   }
 
   public function onBeforeStepTested(BeforeStepTested $event)
@@ -326,15 +321,9 @@ class AllureFormatter implements Formatter
   {
     $result = $event->getTestResult();
 
-    if ($result instanceof ExceptionResult && $result->hasException()) {
-      $this->exception = $result->getException();
-      if ($this->exception instanceof ArtifactExceptionInterface) {
-        $this->attachment[md5_file($this->exception->getScreenPath())] = $this->exception->getScreenPath();
-        $this->attachment[md5_file($this->exception->getHtmlPath())] = $this->exception->getHtmlPath();
-      }
-    }
+    $this->recordResultException($result);
 
-    switch ($event->getTestResult()->getResultCode()) {
+    switch ($result->getResultCode()) {
       case StepResult::FAILED:
         $this->addFailedStep();
         break;
@@ -345,9 +334,6 @@ class AllureFormatter implements Formatter
       case StepResult::SKIPPED:
         $this->addCancelledStep();
         break;
-      case StepResult::PASSED:
-      default:
-        $this->exception = new \Exception('Error occurred out of test scope.');
     }
     $this->addFinishedStep();
   }
@@ -389,9 +375,6 @@ class AllureFormatter implements Formatter
     $severity = new Severity();
 
     $ignoredTags = [];
-
-    $title = $scenarioNode instanceof ExampleNode ? $scenarioNode->getOutlineTitle() : $scenarioNode->getTitle();
-    //$story->stories[] = $title;
 
     if (is_string($this->ignoredTags)) {
       $ignoredTags = array_map('trim', explode(',', $this->ignoredTags));
@@ -448,12 +431,41 @@ class AllureFormatter implements Formatter
 
   }
 
+  private function recordResultException(TestResult $result)
+  {
+    if ($result instanceof ExceptionResult && $result->hasException() && $result->getResultCode() === TestResult::FAILED) {
+      $this->recordException($result->getException());
+    }
+  }
+
+  private function recordHookExceptions(CallResults $calls)
+  {
+    foreach ($calls as $call) {
+      if ($call->hasException()) {
+        $this->recordException($call->getException());
+      }
+    }
+  }
+
+  private function recordException(\Throwable $exception)
+  {
+    $this->exception = $this->exception ?? $exception;
+    if (!$exception instanceof ArtifactExceptionInterface) {
+      return;
+    }
+
+    foreach ([$exception->getScreenPath(), $exception->getHtmlPath()] as $path) {
+      if (is_string($path) && is_file($path) && is_readable($path)) {
+        $hash = md5_file($path);
+        if ($hash !== false) {
+          $this->attachment[$hash] = $path;
+        }
+      }
+    }
+  }
+
   protected function processScenarioResult($result)
   {
-
-    if ($result instanceof ExceptionResult && $result->hasException()) {
-      $this->exception = $result->getException();
-    }
 
     switch ($result->getResultCode()) {
       case StepResult::FAILED:
@@ -468,10 +480,6 @@ class AllureFormatter implements Formatter
       case StepResult::SKIPPED:
         $this->addTestCaseCancelled();
         break;
-      case StepResult::PASSED:
-      default:
-        $this->exception = new \Exception('Error occurred out of test scope.');
-
     }
     $this->addTestCaseFinished();
   }
@@ -550,9 +558,10 @@ class AllureFormatter implements Formatter
   private function addTestCaseFailed()
   {
 
+    $exception = $this->exception ?? new \Exception('Error occurred out of test scope.');
     $event = new TestCaseFailedEvent();
-    $event->withException($this->exception)
-      ->withMessage($this->exception->getMessage());
+    $event->withException($exception)
+      ->withMessage($exception->getMessage());
     $this->addAttachments();
 
     $this->getLifeCycle()->fire($event);
