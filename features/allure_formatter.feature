@@ -96,3 +96,98 @@ Feature: Allure Formatter
         </test-cases>
       </alr:test-suite>
       """
+
+  Scenario: Each outline example has its own result
+    Given a file named "behat.yml" with:
+      """
+      default:
+        extensions:
+          Allure\Behat\AllureFormatterExtension: ~
+      """
+    And a file named "features/bootstrap/FeatureContext.php" with:
+      """
+      <?php
+      use Allure\Behat\Exception\ArtifactExceptionInterface;
+      use Behat\Behat\Context\Context;
+      use Behat\Behat\Hook\Scope\BeforeScenarioScope;
+      use Behat\Behat\Tester\Exception\PendingException;
+      use Behat\Gherkin\Node\ExampleNode;
+
+      class TeardownFailure extends RuntimeException implements ArtifactExceptionInterface
+      {
+          public function __construct($message, ?\Behat\Mink\Driver\CoreDriver $driver = null, ?\Exception $previous = null) {
+              parent::__construct($message, 0, $previous);
+          }
+          public function getUrl() {}
+          public function getScreenPath() {}
+          public function getHtmlPath() { return __DIR__ . '/failure.html'; }
+      }
+
+      class FeatureContext implements Context
+      {
+          private $value;
+
+          /** @BeforeScenario */
+          public function setUp(BeforeScenarioScope $scope) {
+              $scenario = $scope->getScenario();
+              if ($scenario instanceof ExampleNode && $scenario->getTokens()['value'] === 'setup') {
+                  throw new RuntimeException('Setup failed');
+              }
+          }
+
+          /** @AfterScenario */
+          public function tearDown() {
+              if (in_array($this->value, ['teardown', 'both', 'pending'], true)) {
+                  throw new TeardownFailure('Teardown failed');
+              }
+          }
+
+          /** @Given the value is :value */
+          public function checkValue($value) {
+              $this->value = $value;
+              if ($value === 'pending') {
+                  throw new PendingException('Pending step');
+              }
+              if ($value === 'bad' || $value === 'both') {
+                  throw new RuntimeException('Invalid value: ' . $value);
+              }
+          }
+      }
+      """
+    And a file named "features/bootstrap/failure.html" with:
+      """
+      <html>Teardown diagnostics</html>
+      """
+    And a file named "features/Outline.feature" with:
+      """
+      Feature: Outline results
+        Scenario Outline: Validate a value
+          Given the value is <value>
+
+          Examples:
+            | value    |
+            | setup    |
+            | teardown |
+            | both     |
+            | pending  |
+            | bad      |
+            | good     |
+
+        Scenario: Ordinary scenario with a failing hook
+          Given the value is teardown
+      """
+    When I run "behat --no-colors -f allure -o allure-results"
+    Then it should fail
+    And "allure-results/*testsuite.xml" file xml should satisfy:
+      """
+      count(/alr:test-suite/test-cases/test-case) = 7
+      count(//test-case[@status='failed' and title='Validate a value' and parameters/parameter[@name='value' and @value='bad'] and count(steps/step)=1 and steps/step/name='the value is bad' and not(attachments/attachment) and failure/message='Invalid value: bad']) = 1
+      count(//test-case[@status='passed' and title='Validate a value' and parameters/parameter[@name='value' and @value='good'] and count(steps/step)=1 and steps/step/name='the value is good' and not(failure)]) = 1
+      count(//test-case[parameters/parameter[@value='bad'] and contains(name, 'Outline.feature:11')]) = 1
+      count(//test-case[parameters/parameter[@value='good'] and contains(name, 'Outline.feature:12')]) = 1
+      count(//test-case[@status='failed' and parameters/parameter[@value='setup'] and steps/step[@status='canceled'] and failure/message='Setup failed']) = 1
+      count(//test-case[@status='failed' and parameters/parameter[@value='teardown'] and steps/step[@status='passed'] and count(attachments/attachment)=1 and failure/message='Teardown failed']) = 1
+      count(//test-case[@status='failed' and parameters/parameter[@value='both'] and failure/message='Invalid value: both']) = 1
+      count(//test-case[@status='failed' and parameters/parameter[@value='pending'] and failure/message='Teardown failed']) = 1
+      count(//test-case[@status='failed' and title='Ordinary scenario with a failing hook' and failure/message='Teardown failed']) = 1
+      """
